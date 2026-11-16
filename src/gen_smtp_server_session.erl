@@ -1583,6 +1583,10 @@ report_recipient(multiple, [{ResponseType, Value} | Rest], State) ->
     report_recipient(multiple, Rest, State).
 
 -ifdef(TEST).
+%% Test certificates are signed by a test CA and issued for "mx*.example.com", not "localhost",
+%% while `verify_peer' is the default for `ssl' clients since OTP-26
+-define(TEST_SSL_CLIENT_OPTS, [{verify, verify_none}]).
+
 parse_encoded_address_test_() ->
     [
         {"Valid addresses should parse", fun() ->
@@ -3008,7 +3012,7 @@ smtp_session_tls_test_() ->
                         {tcp, CSock, Packet4} -> ok
                     end,
                     ?assertMatch("220 " ++ _, Packet4),
-                    Result = smtp_socket:to_ssl_client(CSock),
+                    Result = smtp_socket:to_ssl_client(CSock, ?TEST_SSL_CLIENT_OPTS),
                     ?assertMatch({ok, _Socket}, Result),
                     {ok, _Socket} = Result
                 %smtp_socket:active_once(Socket),
@@ -3054,7 +3058,7 @@ smtp_session_tls_test_() ->
                         {tcp, CSock, Packet4} -> ok
                     end,
                     ?assertMatch("220 " ++ _, Packet4),
-                    Result = smtp_socket:to_ssl_client(CSock),
+                    Result = smtp_socket:to_ssl_client(CSock, ?TEST_SSL_CLIENT_OPTS),
                     ?assertMatch({ok, _Socket}, Result),
                     {ok, Socket} = Result,
                     smtp_socket:active_once(Socket),
@@ -3122,7 +3126,7 @@ smtp_session_tls_test_() ->
                         {tcp, CSock, Packet4} -> ok
                     end,
                     ?assertMatch("220 " ++ _, Packet4),
-                    Result = smtp_socket:to_ssl_client(CSock),
+                    Result = smtp_socket:to_ssl_client(CSock, ?TEST_SSL_CLIENT_OPTS),
                     ?assertMatch({ok, _Socket}, Result),
                     {ok, Socket} = Result,
                     smtp_socket:active_once(Socket),
@@ -3231,7 +3235,7 @@ smtp_session_tls_test_() ->
                     receive
                         {tcp, CSock, _} -> ok
                     end,
-                    {ok, Socket} = smtp_socket:to_ssl_client(CSock),
+                    {ok, Socket} = smtp_socket:to_ssl_client(CSock, ?TEST_SSL_CLIENT_OPTS),
                     smtp_socket:active_once(Socket),
                     smtp_socket:send(Socket, "EHLO somehost.com\r\n"),
                     receive
@@ -3338,7 +3342,7 @@ smtp_session_tls_test_() ->
                     receive
                         {tcp, CSock, _} -> ok
                     end,
-                    {ok, Socket} = smtp_socket:to_ssl_client(CSock),
+                    {ok, Socket} = smtp_socket:to_ssl_client(CSock, ?TEST_SSL_CLIENT_OPTS),
                     smtp_socket:active_once(Socket),
                     smtp_socket:send(Socket, "EHLO somehost.com\r\n"),
                     ReadSSLExtensions = fun(F, Acc) ->
@@ -3405,7 +3409,12 @@ smtp_session_tls_sni_test_() ->
                 smtp_server_example,
                 [
                     {sessionoptions, [
-                        {tls_options, [{sni_hosts, SniHosts}]},
+                        %% Newer OTP requires default certificate and key even with `sni_hosts'
+                        {tls_options, [
+                            {keyfile, "test/fixtures/mx1.example.com-server.key"},
+                            {certfile, "test/fixtures/mx1.example.com-server.crt"},
+                            {sni_hosts, SniHosts}
+                        ]},
                         {callbackoptions, [{auth, true}]}
                     ]},
                     {domain, "localhost"},

@@ -259,18 +259,18 @@ to_ssl_server(Socket, Options, Timeout) when is_port(Socket) ->
 to_ssl_server(_Socket, _Options, _Timeout) ->
     {error, already_ssl}.
 
--spec to_ssl_client(Socket :: socket()) -> {'ok', ssl:sslsocket()} | {'error', 'already_ssl'}.
+-spec to_ssl_client(Socket :: socket()) -> {'ok', ssl:sslsocket()} | {'error', any()}.
 to_ssl_client(Socket) ->
     to_ssl_client(Socket, []).
 
 -spec to_ssl_client(Socket :: socket(), Options :: list()) ->
-    {'ok', ssl:sslsocket()} | {'error', 'already_ssl'}.
+    {'ok', ssl:sslsocket()} | {'error', any()}.
 to_ssl_client(Socket, Options) ->
     to_ssl_client(Socket, Options, infinity).
 
 -spec to_ssl_client(
     Socket :: socket(), Options :: list(), Timeout :: non_neg_integer() | 'infinity'
-) -> {'ok', ssl:sslsocket()} | {'error', 'already_ssl'}.
+) -> {'ok', ssl:sslsocket()} | {'error', any()}.
 to_ssl_client(Socket, Options, Timeout) when is_port(Socket) ->
     ssl:connect(Socket, ssl_connect_options(Options), Timeout);
 to_ssl_client(_Socket, _Options, _Timeout) ->

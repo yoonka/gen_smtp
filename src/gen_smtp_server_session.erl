@@ -59,7 +59,8 @@
     handle_cast/2,
     handle_info/2,
     terminate/2,
-    code_change/3
+    code_change/3,
+    format_status/1
 ]).
 -export_type([options/0, error_class/0, protocol_message/0]).
 
@@ -93,7 +94,14 @@
     options = [] :: [tuple()],
     % Set by a successful AUTH, for the rest of the session. The envelope
     % cannot hold this: it is replaced after every transaction.
-    authenticated = false :: boolean()
+    authenticated = false :: boolean(),
+    % Client bytes received after an end-of-data line and not yet handled
+    % (RFC 2920 pipelining). next_command/1 takes them one line at a time,
+    % before the socket is read again.
+    pending = <<>> :: binary(),
+    % The start of a line left at the end of those bytes. The rest of it is
+    % the next line read from the socket.
+    partial = <<>> :: binary()
 }).
 
 -type tls_opt() :: ssl:tls_server_option().
@@ -280,8 +288,6 @@ handle_info({receive_data, {error, Other}}, #state{readmessage = true} = State) 
 handle_info(
     {receive_data, Body, Rest},
     #state{
-        socket = Socket,
-        transport = Transport,
         readmessage = true,
         envelope = Env,
         module = Module,
@@ -289,13 +295,6 @@ handle_info(
         maxsize = MaxSize
     } = State
 ) ->
-    % send the remainder of the data...
-    case Rest of
-        % no remaining data
-        <<>> -> ok;
-        _ -> self() ! {Transport:name(), Socket, Rest}
-    end,
-    setopts(State, [{packet, line}]),
     %% Unescape periods at start of line (rfc5321 4.5.2)
     Data = re:replace(Body, <<"^\\\.">>, <<>>, [global, multiline, {return, binary}]),
     #envelope{from = From, to = To} = Env,
@@ -305,58 +304,27 @@ handle_info(
                 From, To, Data, OldCallbackState
             ),
             report_recipient(ResponseType, Value, State),
-            setopts(State, [{active, once}]),
-            {noreply,
-                State#state{
-                    readmessage = false,
-                    envelope = #envelope{},
-                    callbackstate = CallbackState
-                },
-                ?TIMEOUT};
+            end_data(Rest, State#state{callbackstate = CallbackState});
         false ->
             send(State, "552 Message too large\r\n"),
-            setopts(State, [{active, once}]),
             % might not even be able to get here anymore...
-            {noreply, State#state{readmessage = false, envelope = #envelope{}}, ?TIMEOUT}
+            end_data(Rest, State)
     end;
-handle_info(
-    {SocketType, Socket, Packet},
-    #state{socket = Socket, transport = Transport, waitingauth = false} = State
-) when
+%% The rest of a line whose start came after an end-of-data line.
+handle_info({SocketType, Socket, Packet}, #state{socket = Socket, partial = Partial} = State) when
+    (SocketType =:= tcp orelse SocketType =:= ssl), Partial =/= <<>>
+->
+    handle_info({SocketType, Socket, <<Partial/binary, Packet/binary>>}, State#state{partial = <<>>});
+%% A line from the client. One that carries credentials (an AUTH command or a
+%% SASL response) is handled so that a crash, in this module or in the
+%% callback module, cannot write them to the log: see guard_credentials/2.
+handle_info({SocketType, Socket, Packet} = Info, #state{socket = Socket} = State) when
     SocketType =:= tcp; SocketType =:= ssl
 ->
-    case handle_request(parse_request(Packet), State) of
-        {ok, #state{options = Options, readmessage = true, maxsize = MaxSize} = NewState} ->
-            Session = self(),
-            Size = 0,
-            setopts(NewState, [{packet, raw}]),
-            %% TODO: change to receive asynchronously in the same process
-            spawn_opt(
-                fun() ->
-                    receive_data([], Transport, Socket, 0, Size, MaxSize, Session, Options)
-                end,
-                [link, {fullsweep_after, 0}]
-            ),
-            {noreply, NewState, ?TIMEOUT};
-        {ok, NewState} ->
-            setopts(NewState, [{active, once}]),
-            {noreply, NewState, ?TIMEOUT};
-        {stop, Reason, NewState} ->
-            {stop, Reason, NewState}
+    case carries_credentials(Packet, State) of
+        true -> guard_credentials(fun() -> handle_packet(Info, State) end, State);
+        false -> handle_packet(Info, State)
     end;
-handle_info({SocketType, Socket, Packet}, #state{socket = Socket} = State) when
-    SocketType =:= tcp; SocketType =:= ssl
-->
-    %% We are in SASL state RFC-4954
-    Request = binstr:strip(
-        binstr:strip(binstr:strip(binstr:strip(Packet, right, $\n), right, $\r), right, $\s),
-        left,
-        $\s
-    ),
-    ?LOG_DEBUG("Got SASL request ~p", [Request], ?LOGGER_META),
-    {ok, NewState} = sasl_response(Request, State),
-    setopts(NewState, [{active, once}]),
-    {noreply, NewState, ?TIMEOUT};
 handle_info({Kind, _Socket}, State) when
     Kind == tcp_closed;
     Kind == ssl_closed
@@ -390,6 +358,49 @@ handle_info(Info, #state{module = Module, callbackstate = OldCallbackState} = St
             {noreply, State, ?TIMEOUT}
     end.
 
+%% A line from the client.
+handle_packet(
+    {SocketType, Socket, Packet},
+    #state{socket = Socket, transport = Transport, waitingauth = false} = State
+) when
+    SocketType =:= tcp; SocketType =:= ssl
+->
+    case handle_request(parse_request(Packet), State) of
+        {ok,
+            #state{options = Options, readmessage = true, maxsize = MaxSize, pending = Pending} =
+                NewState} ->
+            Session = self(),
+            Size = 0,
+            setopts(NewState, [{packet, raw}]),
+            %% TODO: change to receive asynchronously in the same process
+            %% Bytes already received after the DATA line are the start of
+            %% the message, ahead of what is still on the socket.
+            spawn_opt(
+                fun() ->
+                    receive_data_start(Pending, Transport, Socket, Size, MaxSize, Session, Options)
+                end,
+                [link, {fullsweep_after, 0}]
+            ),
+            {noreply, NewState#state{pending = <<>>}, ?TIMEOUT};
+        {ok, NewState} ->
+            {noreply, next_command(NewState), ?TIMEOUT};
+        {stop, Reason, NewState} ->
+            {stop, Reason, NewState}
+    end;
+handle_packet({SocketType, Socket, Packet}, #state{socket = Socket} = State) when
+    SocketType =:= tcp; SocketType =:= ssl
+->
+    %% We are in SASL state RFC-4954
+    Request = binstr:strip(
+        binstr:strip(binstr:strip(binstr:strip(Packet, right, $\n), right, $\r), right, $\s),
+        left,
+        $\s
+    ),
+    %% The response itself is not logged: it holds credentials.
+    ?LOG_DEBUG("Got SASL response", ?LOGGER_META),
+    {ok, NewState} = sasl_response(Request, State),
+    {noreply, next_command(NewState), ?TIMEOUT}.
+
 %% @hidden
 -spec terminate(Reason :: any(), State :: #state{}) -> 'ok'.
 terminate(Reason, #state{
@@ -400,6 +411,25 @@ terminate(Reason, #state{
 }) ->
     ok = Transport:close(Socket),
     Module:terminate(Reason, CallbackState).
+
+%% @hidden
+%% A crash report prints the last message the session received and its
+%% state. A line that carries credentials is left out of the message, and
+%% the client bytes not yet handled (pipelined, which can be SASL responses)
+%% are left out of the state.
+format_status(#{state := #state{socket = Socket, partial = Partial} = State} = Status) ->
+    Reported = Status#{state := State#state{pending = <<>>, partial = <<>>}},
+    case Status of
+        #{message := {SocketType, Socket, Packet}} when SocketType =:= tcp; SocketType =:= ssl ->
+            case carries_credentials(<<Partial/binary, Packet/binary>>, State) of
+                true -> Reported#{message := {SocketType, Socket, redacted}};
+                false -> Reported
+            end;
+        _ ->
+            Reported
+    end;
+format_status(Status) ->
+    Status.
 
 %% @hidden
 -spec code_change(OldVsn :: any(), State :: #state{}, Extra :: any()) -> {'ok', #state{}}.
@@ -426,12 +456,16 @@ parse_request(Packet) ->
     ),
     case binstr:strchr(Request, $\s) of
         0 ->
-            ?LOG_DEBUG("got a ~s request", [Request], ?LOGGER_META),
+            ?LOG_DEBUG("got a ~s request", [loggable_verb(Request)], ?LOGGER_META),
             {binstr:to_upper(Request), <<>>};
         Index ->
             Verb = binstr:substr(Request, 1, Index - 1),
             Parameters = binstr:strip(binstr:substr(Request, Index + 1), left, $\s),
-            ?LOG_DEBUG("got a ~s request with parameters ~s", [Verb, Parameters], ?LOGGER_META),
+            ?LOG_DEBUG(
+                "got a ~s request with parameters ~s",
+                [loggable_verb(Verb), loggable_parameters(Verb, Parameters)],
+                ?LOGGER_META
+            ),
             {binstr:to_upper(Verb), Parameters}
     end.
 
@@ -923,6 +957,11 @@ handle_request(
                         % RFC 3207 §4.2: the server MUST discard what it
                         % learned from the client before the handshake.
                         authenticated = false,
+                        % RFC 3207 §4.2: nothing received before the
+                        % handshake carries over into the TLS session, so no
+                        % pipelined plaintext command runs (CVE-2011-0411).
+                        pending = <<>>,
+                        partial = <<>>,
                         callbackstate = Module:handle_STARTTLS(OldCallbackState)
                     }};
                 {error, Reason} ->
@@ -1166,11 +1205,9 @@ try_auth(
             case Module:handle_AUTH(AuthType, Username, Credential, OldCallbackState) of
                 {ok, CallbackState} ->
                     send(State, "235 Authentication successful.\r\n"),
-                    {ok, NewState#state{
-                        callbackstate = CallbackState,
-                        envelope = Envelope#envelope{auth = {Username, Credential}},
-                        authenticated = true
-                    }};
+                    %% The credentials are not kept: nothing reads them
+                    %% after this, and the state is printed in a crash report.
+                    {ok, NewState#state{callbackstate = CallbackState, authenticated = true}};
                 _Other ->
                     send(State, "535 Authentication failed.\r\n"),
                     {ok, NewState}
@@ -1190,6 +1227,13 @@ try_auth(
 %binary_to_list(base64:encode(lists:flatten(A ++ B))).
 
 %% @doc a tight loop to receive the message body
+%% The reader starts with the bytes already received after the DATA line, if
+%% any (pipelined, see next_command/1).
+receive_data_start(<<>>, Transport, Socket, Size, MaxSize, Session, Options) ->
+    receive_data([], Transport, Socket, 0, Size, MaxSize, Session, Options);
+receive_data_start(Pending, Transport, Socket, Size, MaxSize, Session, Options) ->
+    got_data(Pending, [], Transport, Socket, 0, Size, MaxSize, Session, Options).
+
 receive_data(Acc, Transport, Socket, _, Size, MaxSize, Session, _Options) when
     MaxSize =/= 'infinity', Size > MaxSize
 ->
@@ -1197,112 +1241,13 @@ receive_data(Acc, Transport, Socket, _, Size, MaxSize, Session, _Options) when
     discard_data(data_tail(Acc), <<>>, Transport, Socket, Session, size_exceeded);
 receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) ->
     case Transport:recv(Socket, RecvSize, 1000) of
-        {ok, Packet} when Acc =:= [] ->
-            case
-                check_bare_crlf(
-                    Packet, <<>>, proplists:get_value(allow_bare_newlines, Options, false), 0
-                )
-            of
-                error ->
-                    discard_data(<<>>, Packet, Transport, Socket, Session, bare_newline);
-                FixedPacket ->
-                    case binstr:strpos(FixedPacket, <<"\r\n.\r\n">>) of
-                        0 ->
-                            ?LOG_DEBUG(
-                                "received ~B bytes; size is now ~p",
-                                [
-                                    RecvSize, Size + size(Packet)
-                                ],
-                                ?LOGGER_META
-                            ),
-                            ?LOG_DEBUG("memory usage: ~p", [erlang:process_info(self(), memory)], ?LOGGER_META),
-                            receive_data(
-                                [FixedPacket | Acc],
-                                Transport,
-                                Socket,
-                                RecvSize,
-                                Size + byte_size(FixedPacket),
-                                MaxSize,
-                                Session,
-                                Options
-                            );
-                        Index ->
-                            String = binstr:substr(FixedPacket, 1, Index - 1),
-                            Rest = binstr:substr(FixedPacket, Index + 5),
-                            ?LOG_DEBUG(
-                                "memory usage before flattening: ~p",
-                                [
-                                    erlang:process_info(self(), memory)
-                                ],
-                                ?LOGGER_META
-                            ),
-                            Result = list_to_binary(lists:reverse([String | Acc])),
-                            ?LOG_DEBUG(
-                                "memory usage after flattening: ~p",
-                                [
-                                    erlang:process_info(self(), memory)
-                                ],
-                                ?LOGGER_META
-                            ),
-                            Session ! {receive_data, Result, Rest}
-                    end
-            end;
         {ok, Packet} ->
-            [Last | _] = Acc,
-            case
-                check_bare_crlf(
-                    Packet, Last, proplists:get_value(allow_bare_newlines, Options, false), 0
-                )
-            of
-                error ->
-                    discard_data(data_tail(Acc), Packet, Transport, Socket, Session, bare_newline);
-                FixedPacket ->
-                    case binstr:strpos(FixedPacket, <<"\r\n.\r\n">>) of
-                        0 ->
-                            ?LOG_DEBUG(
-                                "received ~B bytes; size is now ~p",
-                                [
-                                    RecvSize, Size + size(Packet)
-                                ],
-                                ?LOGGER_META
-                            ),
-                            ?LOG_DEBUG("memory usage: ~p", [erlang:process_info(self(), memory)], ?LOGGER_META),
-                            receive_data(
-                                [FixedPacket | Acc],
-                                Transport,
-                                Socket,
-                                RecvSize,
-                                Size + byte_size(FixedPacket),
-                                MaxSize,
-                                Session,
-                                Options
-                            );
-                        Index ->
-                            String = binstr:substr(FixedPacket, 1, Index - 1),
-                            Rest = binstr:substr(FixedPacket, Index + 5),
-                            ?LOG_DEBUG(
-                                "memory usage before flattening: ~p",
-                                [
-                                    erlang:process_info(self(), memory)
-                                ],
-                                ?LOGGER_META
-                            ),
-                            Result = list_to_binary(lists:reverse([String | Acc])),
-                            ?LOG_DEBUG(
-                                "memory usage after flattening: ~p",
-                                [
-                                    erlang:process_info(self(), memory)
-                                ],
-                                ?LOGGER_META
-                            ),
-                            Session ! {receive_data, Result, Rest}
-                    end
-            end;
+            got_data(Packet, Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options);
         {error, timeout} when RecvSize =:= 0, length(Acc) > 1 ->
             % check that we didn't accidentally receive a \r\n.\r\n split across 2 receives
             [A, B | Acc2] = Acc,
             Packet = list_to_binary([B, A]),
-            case binstr:strpos(Packet, <<"\r\n.\r\n">>) of
+            case binstr:strpos(Packet, ?DATA_END) of
                 0 ->
                     % uh-oh
                     ?LOG_DEBUG(
@@ -1315,24 +1260,7 @@ receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) 
                     % eventually we'll either get data or a different error, just keep retrying
                     receive_data(Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
                 Index ->
-                    String = binstr:substr(Packet, 1, Index - 1),
-                    Rest = binstr:substr(Packet, Index + 5),
-                    ?LOG_DEBUG(
-                        "memory usage before flattening: ~p",
-                        [
-                            erlang:process_info(self(), memory)
-                        ],
-                        ?LOGGER_META
-                    ),
-                    Result = list_to_binary(lists:reverse([String | Acc2])),
-                    ?LOG_DEBUG(
-                        "memory usage after flattening: ~p",
-                        [
-                            erlang:process_info(self(), memory)
-                        ],
-                        ?LOGGER_META
-                    ),
-                    Session ! {receive_data, Result, Rest}
+                    end_of_data(Packet, Index, Acc2, Session)
             end;
         {error, timeout} ->
             receive_data(Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
@@ -1375,6 +1303,68 @@ data_tail([Last | _]) -> last_bytes(Last).
 last_bytes(Bin) ->
     Keep = min(byte_size(Bin), byte_size(?DATA_END) - 1),
     binary:part(Bin, byte_size(Bin) - Keep, Keep).
+%% One received packet of the message, the first one included (no previous
+%% packet).
+got_data(Packet, Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) ->
+    Prev =
+        case Acc of
+            [] -> <<>>;
+            [Last | _] -> Last
+        end,
+    case
+        check_bare_crlf(
+            Packet, Prev, proplists:get_value(allow_bare_newlines, Options, false), 0
+        )
+    of
+        error ->
+            discard_data(data_tail(Acc), Packet, Transport, Socket, Session, bare_newline);
+        FixedPacket ->
+            case binstr:strpos(FixedPacket, ?DATA_END) of
+                0 ->
+                    ?LOG_DEBUG(
+                        "received ~B bytes; size is now ~p",
+                        [
+                            RecvSize, Size + size(Packet)
+                        ],
+                        ?LOGGER_META
+                    ),
+                    ?LOG_DEBUG("memory usage: ~p", [erlang:process_info(self(), memory)], ?LOGGER_META),
+                    receive_data(
+                        [FixedPacket | Acc],
+                        Transport,
+                        Socket,
+                        RecvSize,
+                        Size + byte_size(FixedPacket),
+                        MaxSize,
+                        Session,
+                        Options
+                    );
+                Index ->
+                    end_of_data(FixedPacket, Index, Acc, Session)
+            end
+    end.
+
+%% The end-of-data line starts at Index in Packet; Acc holds the message data
+%% received before Packet, latest first.
+end_of_data(Packet, Index, Acc, Session) ->
+    String = binstr:substr(Packet, 1, Index - 1),
+    Rest = binstr:substr(Packet, Index + byte_size(?DATA_END)),
+    ?LOG_DEBUG(
+        "memory usage before flattening: ~p",
+        [
+            erlang:process_info(self(), memory)
+        ],
+        ?LOGGER_META
+    ),
+    Result = list_to_binary(lists:reverse([String | Acc])),
+    ?LOG_DEBUG(
+        "memory usage after flattening: ~p",
+        [
+            erlang:process_info(self(), memory)
+        ],
+        ?LOGGER_META
+    ),
+    Session ! {receive_data, Result, Rest}.
 
 check_for_bare_crlf(Bin, Offset) ->
     case
@@ -1464,15 +1454,101 @@ setopts(#state{transport = Transport, socket = Sock} = St, Opts) ->
             throw({stop, {setopts_error, Err}, St1})
     end.
 
-%% A rejected message has been read to its end. Ends the transaction and
-%% goes on with the bytes that followed the end-of-data line, in line mode.
-end_data(Rest, #state{transport = Transport, socket = Socket} = State) ->
-    case Rest of
-        <<>> -> ok;
-        _ -> self() ! {Transport:name(), Socket, Rest}
-    end,
-    setopts(State, [{packet, line}, {active, once}]),
-    {noreply, State#state{readmessage = false, envelope = #envelope{}}, ?TIMEOUT}.
+%% RFC 2920: the next command comes from the pending bytes (received after
+%% an end-of-data line) while they hold a whole line. Each line is sent to
+%% this process as if it came from the socket, which stays passive until
+%% the last one is handled, so no socket message can arrive in between.
+%% Then the socket is read again. A partial last line is kept in
+%% #state.partial and completed by the next line from the socket, without
+%% blocking the session meanwhile.
+next_command(#state{pending = Pending, transport = Transport, socket = Socket} = State) ->
+    case binary:split(Pending, <<"\n">>) of
+        [Line, Rest] ->
+            self() ! {Transport:name(), Socket, <<Line/binary, "\n">>},
+            State#state{pending = Rest};
+        [Partial] ->
+            setopts(State, [{active, once}]),
+            State#state{pending = <<>>, partial = Partial}
+    end.
+
+%% A message has been read to its end. Ends the transaction and goes on with
+%% the bytes that followed the end-of-data line, one line at a time.
+end_data(Rest, State) ->
+    setopts(State, [{packet, line}]),
+    State1 = State#state{readmessage = false, envelope = #envelope{}, pending = Rest},
+    {noreply, next_command(State1), ?TIMEOUT}.
+%% Whether a line from the client carries credentials: a SASL response, or
+%% an AUTH command, whose parameters can hold an initial response.
+carries_credentials(_Packet, #state{waitingauth = Waiting}) when Waiting =/= false ->
+    true;
+carries_credentials(Packet, _State) ->
+    case binstr:strip(Packet, left, $\s) of
+        <<Verb:4/binary, _/binary>> -> binstr:to_upper(Verb) =:= <<"AUTH">>;
+        _ -> false
+    end.
+
+%% Runs Fun, which handles a line that carries credentials. If it crashes,
+%% its exit reason can hold them (in an exception message, an exit reason, or
+%% the arguments of a call in the stack), and both the crash report and
+%% ranch's error report print the exit reason. The session instead stops with
+%% the class and type of the exception, and the stack with the arity of each
+%% call in place of its arguments. This module's own throws, {stop, Reason,
+%% #state{}} (see send/2 and setopts/2), are gen_server returns and pass
+%% through. Any other throw, such as a callback's, is handled like an error:
+%% gen_server would stop with it as a bad return value.
+guard_credentials(Fun, State) ->
+    try
+        Fun()
+    catch
+        throw:{stop, _Reason, #state{}} = Return ->
+            Return;
+        Class:Reason:Stack ->
+            {stop, {{Class, error_type(Reason)}, lists:map(fun without_args/1, Stack)}, State}
+    end.
+
+error_type(#{'__exception__' := true, '__struct__' := Exception}) -> Exception;
+error_type(Reason) when is_atom(Reason) -> Reason;
+error_type(Reason) when is_tuple(Reason), is_atom(element(1, Reason)) -> element(1, Reason);
+error_type(_Reason) -> redacted.
+
+without_args({Module, Function, Args, Location}) when is_list(Args) ->
+    {Module, Function, length(Args), Location};
+without_args(Frame) ->
+    Frame.
+
+%% A line that is not an SMTP command is not logged: it can be a SASL
+%% response sent without waiting for its 334, after the AUTH was rejected.
+loggable_verb(Verb) ->
+    case
+        lists:member(binstr:to_upper(Verb), [
+            <<"HELO">>,
+            <<"EHLO">>,
+            <<"LHLO">>,
+            <<"AUTH">>,
+            <<"STARTTLS">>,
+            <<"MAIL">>,
+            <<"RCPT">>,
+            <<"DATA">>,
+            <<"BDAT">>,
+            <<"RSET">>,
+            <<"VRFY">>,
+            <<"EXPN">>,
+            <<"HELP">>,
+            <<"NOOP">>,
+            <<"QUIT">>,
+            <<"ETRN">>
+        ])
+    of
+        true -> Verb;
+        false -> <<"non-SMTP">>
+    end.
+
+%% AUTH parameters are logged without the initial response.
+loggable_parameters(Verb, Parameters) ->
+    case binstr:to_upper(Verb) of
+        <<"AUTH">> -> hd(binary:split(Parameters, <<" ">>));
+        _ -> Parameters
+    end.
 
 hostname(Opts) ->
     proplists:get_value(hostname, Opts, smtp_util:guess_FQDN()).

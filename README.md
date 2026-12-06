@@ -1,8 +1,10 @@
 # gen_smtp
 
-[![Hex pm](http://img.shields.io/hexpm/v/gen_smtp.svg?style=flat)](https://hex.pm/packages/gen_smtp)
-[![CI](https://github.com/gen-smtp/gen_smtp/actions/workflows/ci.yml/badge.svg)](https://github.com/gen-smtp/gen_smtp/actions/workflows/ci.yml)
-[![Docs](https://github.com/gen-smtp/gen_smtp/actions/workflows/docs.yml/badge.svg)](https://github.com/gen-smtp/gen_smtp/actions/workflows/docs.yml)
+[![Hex pm](http://img.shields.io/hexpm/v/gen_smtp_patched.svg?style=flat)](https://hex.pm/packages/gen_smtp_patched)
+[![CI](https://github.com/yoonka/gen_smtp/actions/workflows/ci.yml/badge.svg)](https://github.com/yoonka/gen_smtp/actions/workflows/ci.yml)
+[![Docs](https://github.com/yoonka/gen_smtp/actions/workflows/docs.yml/badge.svg)](https://github.com/yoonka/gen_smtp/actions/workflows/docs.yml)
+
+This is a fork of [gen_smtp](https://github.com/gen-smtp/gen_smtp) with fixes, published on Hex as `gen_smtp_patched`; each fix is described in its [pull request](https://github.com/yoonka/gen_smtp/pulls?q=is%3Apr+is%3Amerged) and the GitHub issues it links.
 
 The Erlang SMTP client and server library.
 
@@ -85,7 +87,7 @@ The `send` method variants `send/2, send/3, send_blocking/2` take an `Options` a
   * **ssl** whether to connect on 465 in ssl mode. Defaults to `false`
   * **sockopts** used for the initial plain or SSL/TLS TCP connection. More info at Erlang documentation [gen_tcp](https://www.erlang.org/doc/man/gen_tcp.html) and [ssl](https://www.erlang.org/doc/man/ssl.html). Defaults to `[binary, {packet, line}, {keepalive, true}, {active, false}]`.
   * **tls** valid values are `always`, `never`, `if_available`. Most modern smtp relays use tls, so set this to `always`. Defaults to `if_available`
-  * **tls_options** used for `STARTTLS` upgrades in `ssl:connect`, More info at [Erlang documentation - ssl](https://www.erlang.org/doc/man/ssl.html). Defaults to `[{versions , ['tlsv1', 'tlsv1.1', 'tlsv1.2']}]`. This is merged with options listed at: [smtp_socket.erl#L50 - SSL_CONNECT_OPTIONS](https://github.com/gen-smtp/gen_smtp/blob/master/src/smtp_socket.erl#L50) .
+  * **tls_options** used for `STARTTLS` upgrades in `ssl:connect`, More info at [Erlang documentation - ssl](https://www.erlang.org/doc/man/ssl.html). Defaults to `[{versions , ['tlsv1', 'tlsv1.1', 'tlsv1.2']}]`. This is merged with options listed at: [smtp_socket.erl#L50 - SSL_CONNECT_OPTIONS](https://github.com/yoonka/gen_smtp/blob/master/src/smtp_socket.erl#L50) .
   * **hostname** the hostname to be used by the smtp relay. Defaults to: `smtp_util:guess_FQDN()`. The hostname on your computer might not be correct, so set this to a valid value.
   * **retries** how many retries per smtp host on temporary failure. Defaults to 1, which means it will retry once if there is a failure.
   * **protocol** valid values are `smtp`, `lmtp`. Default is `smtp`
@@ -194,7 +196,7 @@ gen_smtp_server:start(
                        {callbackoptions, [{parse, true}]}]}]).
 ```
 
-This configures the session to fix bare newlines (other options are `strip`, `ignore` and `false`: `false` rejects emails with bare newlines, `ignore` passes them through unmodified and `strip` removes them) and tells the callback module to run the MIME decoder on the email once its been received. The example callback module also supports the following options: `relay` - whether to relay email on, `auth` - whether to do SMTP authentication and `parse` - whether to invoke the MIME parser. The example callback module is included mainly as an example and are not intended for serious usage. You could easily create your own callback options.
+This configures the session to fix bare newlines (other options are `strip`, `ignore` and `false`: `false` rejects emails with bare newlines, `ignore` passes them through unmodified and `strip` removes them; `fix` and `strip` change the message once it has been read, and only `<CRLF>.<CRLF>` as received ends a message, so a client that ends its message with `<LF>.<LF>` is not understood: once it goes quiet after that line, the message is rejected with `451` and the connection closed) and tells the callback module to run the MIME decoder on the email once its been received. The example callback module also supports the following options: `relay` - whether to relay email on, `auth` - whether to do SMTP authentication and `parse` - whether to invoke the MIME parser. The example callback module is included mainly as an example and are not intended for serious usage. You could easily create your own callback options.
 In general, following options can be specified `gen_smtp_server:options()`:
 
 * `{domain, string()}` - is used as server hostname (it's placed to SMTP server banner and HELO/EHLO response), default - guess from machine hostname

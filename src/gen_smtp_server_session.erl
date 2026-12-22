@@ -52,6 +52,9 @@
 %% rejected (see discard_data/6), or after what looks like an end-of-data line
 %% with bare newlines (see quiet/7).
 -define(DATA_STALL_TIMEOUT, 5000).
+%% How long the reader of a message waits for data before it looks at why the
+%% client is quiet (see quiet/7).
+-define(DATA_QUIET, 1000).
 
 %% External API
 -export([start_link/3, start_link/4]).
@@ -295,6 +298,12 @@ handle_info({receive_data, {error, Reason}, Rest}, #state{readmessage = true} = 
         _ ->
             end_data(Rest, State1)
     end;
+%% The client sent nothing for ?TIMEOUT while its message was read. The reader
+%% watches for that (see quiet/7): this process gets no message while a
+%% message is read, however much of it arrives, so its own timeout would
+%% measure how long the message takes, not how long the client is silent.
+handle_info({receive_data, {error, timeout}}, #state{readmessage = true} = State) ->
+    timed_out(State);
 handle_info({receive_data, {error, Other}}, #state{readmessage = true} = State) ->
     State1 = handle_error(data_receive_error, Other, State),
     {stop, {error_receiving_data, Other}, State1};
@@ -350,11 +359,12 @@ handle_info({Kind, _Socket, Reason}, State) when
 ->
     State1 = handle_error(Kind, Reason, State),
     {stop, normal, State1};
-handle_info(timeout, #state{socket = Socket, transport = Transport} = State) ->
-    send(State, "421 Error: timeout exceeded\r\n"),
-    Transport:close(Socket),
-    State1 = handle_error(timeout, [], State),
-    {stop, normal, State1};
+%% While a message is read, the reader watches for a silent client (see
+%% above). A timeout here only says that this process got no message.
+handle_info(timeout, #state{readmessage = true} = State) ->
+    {noreply, State};
+handle_info(timeout, State) ->
+    timed_out(State);
 handle_info(Info, #state{module = Module, callbackstate = OldCallbackState} = State) ->
     case erlang:function_exported(Module, handle_info, 2) of
         true ->
@@ -394,7 +404,8 @@ handle_packet(
                 end,
                 [link, {fullsweep_after, 0}]
             ),
-            {noreply, NewState#state{pending = <<>>}, ?TIMEOUT};
+            %% No timeout: the reader watches for a silent client.
+            {noreply, NewState#state{pending = <<>>}};
         {ok, NewState} ->
             {noreply, next_command(NewState), ?TIMEOUT};
         {stop, Reason, NewState} ->
@@ -1062,6 +1073,13 @@ reject_sasl(Reply, State) ->
     send(State, [Reply, "\r\n"]),
     {ok, State#state{waitingauth = false, authdata = undefined}}.
 
+%% The client has sent nothing for ?TIMEOUT.
+timed_out(#state{socket = Socket, transport = Transport} = State) ->
+    send(State, "421 Error: timeout exceeded\r\n"),
+    Transport:close(Socket),
+    State1 = handle_error(timeout, [], State),
+    {stop, normal, State1}.
+
 %% Replies to a message rejected while it was received, and reports it to the
 %% callback module.
 reject_data(size_exceeded, State) ->
@@ -1258,7 +1276,7 @@ receive_data(Acc, Transport, Socket, _, Size, MaxSize, Session, _Options) when
     ?LOG_INFO("SMTP message body size ~B exceeded maximum allowed ~B", [Size, MaxSize], ?LOGGER_META),
     discard_data(data_tail(Acc), <<>>, Transport, Socket, Session, size_exceeded);
 receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) ->
-    case Transport:recv(Socket, RecvSize, 1000) of
+    case Transport:recv(Socket, RecvSize, ?DATA_QUIET) of
         {ok, Packet} ->
             got_data(Packet, Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options);
         {error, timeout} ->
@@ -1269,26 +1287,32 @@ receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) 
     end.
 
 %% The client has sent nothing for a second, and its message has not ended.
+%%
 %% If the data so far ends with a line holding only a dot, with bare newlines
 %% around it (<LF>.<LF>), the client may take that for the end of its message
 %% and wait for the reply: only <CRLF>.<CRLF> ends a message. If it stays
 %% quiet, the message is rejected for its bare newlines, and the session
 %% closes the connection. The message is never taken to end there: a client
 %% that pauses after <LF>.<LF> and goes on could then smuggle commands.
+%%
+%% Otherwise the reader waits for the rest of the session's inactivity
+%% timeout, and reports a client that stays silent that long. The session
+%% cannot see this itself: see handle_info/2 for {receive_data, {error,
+%% timeout}}.
 quiet(Acc, Transport, Socket, Size, MaxSize, Session, Options) ->
-    case bare_end_of_data(tail_bytes(Acc, byte_size(?DATA_END))) of
-        false ->
-            receive_data(Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
-        true ->
-            case Transport:recv(Socket, 0, ?DATA_STALL_TIMEOUT) of
-                {ok, Packet} ->
-                    got_data(Packet, Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
-                {error, timeout} ->
-                    Session ! {receive_data, {error, bare_newline}, stalled};
-                {error, Reason} ->
-                    ?LOG_WARNING("SMTP receive error: ~p", [Reason], ?LOGGER_META),
-                    Session ! {receive_data, {error, Reason}}
-            end
+    {Timeout, Report} =
+        case bare_end_of_data(tail_bytes(Acc, byte_size(?DATA_END))) of
+            true -> {?DATA_STALL_TIMEOUT, {receive_data, {error, bare_newline}, stalled}};
+            false -> {?TIMEOUT - ?DATA_QUIET, {receive_data, {error, timeout}}}
+        end,
+    case Transport:recv(Socket, 0, Timeout) of
+        {ok, Packet} ->
+            got_data(Packet, Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
+        {error, timeout} ->
+            Session ! Report;
+        {error, Reason} ->
+            ?LOG_WARNING("SMTP receive error: ~p", [Reason], ?LOGGER_META),
+            Session ! {receive_data, {error, Reason}}
     end.
 
 %% Whether Tail, the end of a message's data, is a line holding only a dot
@@ -3634,6 +3658,30 @@ message_reader_test_() ->
                 ?assertEqual({Packets, Message, Rest}, erlang:insert_element(1, read_packets(Packets), Packets))
              || {Stream, Message, Rest} <- Streams, Packets <- splits(Stream)
             ]
+        end},
+        {"A quiet reader waits for the rest of the inactivity timeout, then reports the client", fun() ->
+            %% The socket of smtp_silent_transport is a process, which is
+            %% told each recv timeout; recv then times out at once.
+            Timeout = fun() ->
+                receive
+                    {recv, T} -> T
+                after 0 -> none
+                end
+            end,
+            Report = fun() ->
+                receive
+                    M when element(1, M) =:= receive_data -> M
+                after 0 -> none
+                end
+            end,
+            quiet([<<"body\r\n">>], smtp_silent_transport, self(), 6, infinity, self(), []),
+            ?assertEqual(?TIMEOUT - ?DATA_QUIET, Timeout()),
+            ?assertEqual({receive_data, {error, timeout}}, Report()),
+            %% After what a client may take for the end of its message, it
+            %% waits only until the client can be told.
+            quiet([<<"body\n.\n">>], smtp_silent_transport, self(), 8, infinity, self(), []),
+            ?assertEqual(?DATA_STALL_TIMEOUT, Timeout()),
+            ?assertEqual({receive_data, {error, bare_newline}, stalled}, Report())
         end}
     ].
 

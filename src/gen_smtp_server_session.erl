@@ -427,17 +427,25 @@ terminate(Reason, #state{
 
 %% @hidden
 %% A crash report prints the last message the session received and its
-%% state. A line that carries credentials is left out of the message, and
-%% the client bytes not yet handled (pipelined, which can be SASL responses)
-%% are left out of the state.
+%% state.
+%%
+%% Left out of the message: a line that carries credentials, and the lines
+%% pipelined behind a message, which the reader hands over with it and which
+%% can be an AUTH command or SASL responses.
+%%
+%% Left out of the state: the client bytes not yet handled (the same
+%% pipelined lines), and what a SASL exchange keeps between its steps, which
+%% is the username during AUTH LOGIN.
 format_status(#{state := #state{socket = Socket, partial = Partial} = State} = Status) ->
-    Reported = Status#{state := State#state{pending = <<>>, partial = <<>>}},
+    Reported = Status#{state := State#state{pending = <<>>, partial = <<>>, authdata = undefined}},
     case Status of
         #{message := {SocketType, Socket, Packet}} when SocketType =:= tcp; SocketType =:= ssl ->
             case carries_credentials(<<Partial/binary, Packet/binary>>, State) of
                 true -> Reported#{message := {SocketType, Socket, redacted}};
                 false -> Reported
             end;
+        #{message := {receive_data, Result, Rest}} when is_binary(Rest), Rest =/= <<>> ->
+            Reported#{message := {receive_data, Result, redacted}};
         _ ->
             Reported
     end;
@@ -1240,21 +1248,28 @@ receive_data_start(<<>>, Transport, Socket, Size, MaxSize, Session, Options) ->
 receive_data_start(Pending, Transport, Socket, Size, MaxSize, Session, Options) ->
     got_data(Pending, [], Transport, Socket, 0, Size, MaxSize, Session, Options).
 
-receive_data(Acc, Transport, Socket, _, Size, MaxSize, Session, _Options) when
+receive_data(Acc, Transport, Socket, _, Size, MaxSize, Session, Options) when
     MaxSize =/= 'infinity', Size > MaxSize
 ->
-    ?LOG_INFO("SMTP message body size ~B exceeded maximum allowed ~B", [Size, MaxSize], ?LOGGER_META),
-    discard_data(data_tail(Acc), <<>>, Transport, Socket, Session, size_exceeded);
+    %% Size counts every byte read. If the last read completed an end-of-data
+    %% line that started in the read before it, those bytes, and the ones
+    %% after them, are not the message's: the message has ended, and the
+    %% session checks its size.
+    case split_end_of_data(Acc) of
+        {Packet, Index, Acc2} ->
+            end_of_data(Packet, Index, Acc2, Session, Options);
+        none ->
+            ?LOG_INFO("SMTP message body size ~B exceeded maximum allowed ~B", [Size, MaxSize], ?LOGGER_META),
+            discard_data(data_tail(Acc), <<>>, Transport, Socket, Session, size_exceeded)
+    end;
 receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) ->
     case Transport:recv(Socket, RecvSize, 1000) of
         {ok, Packet} ->
             got_data(Packet, Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options);
         {error, timeout} when RecvSize =:= 0, length(Acc) > 1 ->
             % check that we didn't accidentally receive a \r\n.\r\n split across 2 receives
-            [A, B | Acc2] = Acc,
-            Packet = list_to_binary([B, A]),
-            case binstr:strpos(Packet, ?DATA_END) of
-                0 ->
+            case split_end_of_data(Acc) of
+                none ->
                     % uh-oh
                     ?LOG_DEBUG(
                         "no data on socket, and no DATA terminator, retrying ~p",
@@ -1265,7 +1280,7 @@ receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) 
                     ),
                     % eventually we'll either get data or a different error, just keep retrying
                     quiet(Acc, Transport, Socket, Size, MaxSize, Session, Options);
-                Index ->
+                {Packet, Index, Acc2} ->
                     end_of_data(Packet, Index, Acc2, Session, Options)
             end;
         {error, timeout} ->
@@ -1274,6 +1289,18 @@ receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) 
             ?LOG_WARNING("SMTP receive error: ~p", [Reason], ?LOGGER_META),
             Session ! {receive_data, {error, Reason}}
     end.
+
+%% An end-of-data line split across the last two reads, which got_data/9,
+%% looking at one read at a time, did not see. Returns the two reads joined,
+%% where the line starts in them, and the reads before them.
+split_end_of_data([A, B | Acc]) ->
+    Packet = <<B/binary, A/binary>>,
+    case binstr:strpos(Packet, ?DATA_END) of
+        0 -> none;
+        Index -> {Packet, Index, Acc}
+    end;
+split_end_of_data(_Acc) ->
+    none.
 
 %% The client has sent nothing for a second, and its message has not ended.
 %% If the data so far ends with a line holding only a dot, with bare newlines
@@ -1324,8 +1351,9 @@ tail_bytes([Packet | Acc], N, Tail) ->
 
 %% After a rejection (bare newline, size), reads and discards the rest of the
 %% message up to the end-of-data line, then reports the rejection with the
-%% bytes that followed that line. Prev is the end of the data before Packet,
-%% so that an end-of-data line split across two reads is found. A client that
+%% bytes that followed that line. Prev is the end of the data before Packet
+%% (see data_tail/1), so that an end-of-data line split across reads is
+%% found. A client that
 %% goes quiet before that line, such as one that ends it with bare LFs
 %% (<LF>.<LF>), is reported as stalled.
 discard_data(Prev, Packet, Transport, Socket, Session, Reason) ->
@@ -1346,8 +1374,10 @@ discard_data(Prev, Packet, Transport, Socket, Session, Reason) ->
             end
     end.
 
-data_tail([]) -> <<>>;
-data_tail([Last | _]) -> last_bytes(Last).
+%% The end of the data in Acc that can hold the start of an end-of-data
+%% line, whatever the size of the reads it came in.
+data_tail(Acc) ->
+    tail_bytes(Acc, byte_size(?DATA_END) - 1).
 
 %% The end of Bin that can hold the start of an end-of-data line split
 %% across two reads.
@@ -1455,22 +1485,23 @@ strip_bare_crlf(Bin) ->
     Options = [{return, binary}, global],
     re:replace(re:replace(Bin, "(?<!\r)\n", "", Options), "\r(?!\n)", "", Options).
 
-%% Whether Data, received after Prev, holds a bare CR or LF. An LF at the
-%% start of Data ends a CRLF when Prev ends with a CR, and a CR at the end of
-%% Data is taken to start a CRLF whose LF comes in the next read.
+%% Whether Data, received after Prev, holds a bare CR or LF. A CR at the end
+%% of Data is taken to start a CRLF whose LF comes in the next read, so it is
+%% checked with that read: when Prev ends with a CR, Data must start with its
+%% LF. Otherwise that CR was bare, and <CR>.<CR> sent as "body<CR>", then
+%% ".<CR>", would pass.
 has_bare_newline(<<>>, _Prev) ->
     false;
 has_bare_newline(Data, Prev) ->
-    Offset =
-        case Data of
-            <<$\n, _/binary>> when byte_size(Prev) > 0 ->
-                case binary:last(Prev) of
-                    $\r -> 1;
-                    _ -> 0
-                end;
-            _ ->
-                0
-        end,
+    PrevEndsWithCR = byte_size(Prev) > 0 andalso binary:last(Prev) =:= $\r,
+    case {PrevEndsWithCR, Data} of
+        {true, <<$\n, _/binary>>} -> has_bare_newline_from(Data, 1);
+        {true, _} -> true;
+        {false, _} -> has_bare_newline_from(Data, 0)
+    end.
+
+%% The same for Data from Offset on, with nothing left to check before it.
+has_bare_newline_from(Data, Offset) ->
     Checked =
         case binary:last(Data) of
             $\r -> binary:part(Data, 0, byte_size(Data) - 1);
@@ -1589,10 +1620,13 @@ loggable_verb(Verb) ->
         false -> <<"non-SMTP">>
     end.
 
-%% AUTH parameters are logged without the initial response.
+%% AUTH parameters are logged without the initial response. The parameters
+%% of a line that is not an SMTP command are not logged, like its first word
+%% (see loggable_verb/1).
 loggable_parameters(Verb, Parameters) ->
-    case binstr:to_upper(Verb) of
-        <<"AUTH">> -> hd(binary:split(Parameters, <<" ">>));
+    case {loggable_verb(Verb), binstr:to_upper(Verb)} of
+        {<<"non-SMTP">>, _} -> <<"(not logged)">>;
+        {_, <<"AUTH">>} -> hd(binary:split(Parameters, <<" ">>));
         _ -> Parameters
     end.
 
@@ -3553,6 +3587,12 @@ stray_newline_test_() ->
             ?assertNot(has_bare_newline(<<"foo\r">>, <<>>)),
             ?assertNot(has_bare_newline(<<"\r">>, <<>>))
         end},
+        {"A CR at the end of a read is bare unless the next read starts with its LF", fun() ->
+            ?assert(has_bare_newline(<<"foo\r\n">>, <<"bar\r">>)),
+            ?assert(has_bare_newline(<<".\r">>, <<"bar\r">>)),
+            ?assert(has_bare_newline(<<"\r\n">>, <<"bar\r">>)),
+            ?assertNot(has_bare_newline(<<"\nfoo\r">>, <<"bar\r">>))
+        end},
         {"Leading bare LFs should check the previous packet", fun() ->
             ?assertNot(has_bare_newline(<<"\nfoo\r\n">>, <<"bar\r">>)),
             ?assertNot(has_bare_newline(<<"\n">>, <<"bar\r">>)),
@@ -3584,6 +3624,24 @@ stray_newline_test_() ->
             ?assertNot(bare_end_of_data(<<"x\n.x\n">>)),
             ?assertNot(bare_end_of_data(<<"x\r\n">>)),
             ?assertNot(bare_end_of_data(<<>>))
+        end},
+        {"An end-of-data line split across the last two reads is found", fun() ->
+            ?assertEqual(
+                {<<"body\r\n.\r\n">>, 5, [<<"x">>]},
+                split_end_of_data([<<".\r\n">>, <<"body\r\n">>, <<"x">>])
+            ),
+            ?assertEqual(
+                {<<"body\r\n.\r\nNOOP\r\n">>, 5, []},
+                split_end_of_data([<<"\nNOOP\r\n">>, <<"body\r\n.\r">>])
+            ),
+            ?assertEqual(none, split_end_of_data([<<"more\r\n">>, <<"body\r\n">>])),
+            ?assertEqual(none, split_end_of_data([<<"body\r\n">>])),
+            ?assertEqual(none, split_end_of_data([]))
+        end},
+        {"The discard starts with the end of the data, across reads", fun() ->
+            ?assertEqual(<<"\r\n.\r">>, data_tail([<<"\r">>, <<".">>, <<"body\r\n">>])),
+            ?assertEqual(<<"dy\r\n">>, data_tail([<<"body\r\n">>])),
+            ?assertEqual(<<>>, data_tail([]))
         end},
         {"The end of the data is taken across packets", fun() ->
             ?assertEqual(<<"oo\n.\n">>, tail_bytes([<<"\n">>, <<".">>, <<"foo\n">>], 5)),

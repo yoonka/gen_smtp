@@ -75,6 +75,20 @@ rejected_data_test_() ->
                 end}}
         end,
         fun(Sock) ->
+            {"The end-of-data line, in a read of its own, does not count towards the size limit", fun() ->
+                start_data(Sock),
+                %% With the CRLF that ends its last line the message is as
+                %% long as the limit allows; the dot and its CRLF come in the
+                %% next read.
+                Headers = <<"Subject: x\r\n\r\n">>,
+                Body = binary:copy(<<"a">>, ?MAX_SIZE - byte_size(Headers) - 2),
+                ok = gen_tcp:send(Sock, [Headers, Body, <<"\r\n">>]),
+                timer:sleep(100),
+                ?assertMatch(<<"250 ", _/binary>>, cmd(Sock, ".")),
+                ?assertMatch(<<"250 ", _/binary>>, cmd(Sock, "NOOP"))
+            end}
+        end,
+        fun(Sock) ->
             {"A message is accepted after a rejected one", fun() ->
                 start_data(Sock),
                 ?assertMatch(<<"451 ", _/binary>>, cmd(Sock, "Subject: x\nbad\r\n.")),

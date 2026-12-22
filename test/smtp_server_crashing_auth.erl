@@ -1,6 +1,7 @@
 %% A gen_smtp_server_session callback module whose handle_AUTH/4 crashes with
 %% the password in its exit reason: it throws for the user "thrower", and
-%% raises an error for any other. Everything else is smtp_server_example.
+%% raises an error for any other. Its handle_DATA/4 crashes on a message that
+%% starts with "Subject: crash". Everything else is smtp_server_example.
 -module(smtp_server_crashing_auth).
 -behaviour(gen_smtp_server_session).
 
@@ -35,6 +36,7 @@ handle_MAIL_extension(Extension, State) ->
 handle_RCPT(To, State) -> smtp_server_example:handle_RCPT(To, State).
 handle_RCPT_extension(Extension, State) ->
     smtp_server_example:handle_RCPT_extension(Extension, State).
+handle_DATA(_From, _To, <<"Subject: crash", _/binary>>, _State) -> error(crash_in_data);
 handle_DATA(From, To, Data, State) -> smtp_server_example:handle_DATA(From, To, Data, State).
 handle_RSET(State) -> smtp_server_example:handle_RSET(State).
 handle_VRFY(Address, State) -> smtp_server_example:handle_VRFY(Address, State).

@@ -52,6 +52,14 @@ credentials_test_() ->
                 Logs = logs(),
                 ?assertNotEqual(nomatch, binary:match(Logs, <<"non-SMTP">>)),
                 refute_secret(Logs, [?PASSWORD, Password])
+            end},
+            {"No part of a line that is not an SMTP command is logged", fun() ->
+                Sock = connect(smtp_server_example),
+                Line = ["first-", ?PASSWORD, " second-", ?PASSWORD],
+                ?assertMatch(<<"500 ", _/binary>>, cmd(Sock, Line)),
+                Logs = logs(),
+                ?assertNotEqual(nomatch, binary:match(Logs, <<"non-SMTP">>)),
+                refute_secret(Logs, [?PASSWORD])
             end}
         ] ++ crash_tests()}.
 
@@ -108,6 +116,36 @@ crash_tests() ->
             Logs = logs(),
             ?assertNotEqual(nomatch, binary:match(Logs, <<"bad_password">>)),
             refute_secret(Logs, [?PASSWORD, Response, Pipelined, <<"Another-S3cret">>])
+        end},
+        {"Lines pipelined behind a message are not in the report of a crash on that message", fun() ->
+            Sock = connect(smtp_server_crashing_auth),
+            ?assertMatch(<<"250 ", _/binary>>, cmd(Sock, "MAIL FROM:<sender@example.com>")),
+            ?assertMatch(<<"250 ", _/binary>>, cmd(Sock, "RCPT TO:<rcpt@example.com>")),
+            ?assertMatch(<<"354 ", _/binary>>, cmd(Sock, "DATA")),
+            Response = base64:encode(<<0, "username", 0, ?PASSWORD/binary>>),
+            %% handle_DATA/4 crashes; the reader handed the AUTH line over
+            %% with the message.
+            ok = gen_tcp:send(Sock, [
+                "Subject: crash\r\n\r\nbody\r\n.\r\n",
+                ["AUTH PLAIN ", Response, "\r\n"]
+            ]),
+            ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 2000)),
+            Logs = logs(),
+            ?assertNotEqual(nomatch, binary:match(Logs, <<"crash_in_data">>)),
+            refute_secret(Logs, [?PASSWORD, Response])
+        end},
+        {"The AUTH LOGIN username is not in the crash report", fun() ->
+            Sock = connect(smtp_server_crashing_auth),
+            User = <<"L0gin-name">>,
+            ?assertMatch(<<"334 ", _/binary>>, cmd(Sock, "AUTH LOGIN")),
+            ?assertMatch(<<"334 ", _/binary>>, cmd(Sock, base64:encode(User))),
+            %% The callback crashes on the password, while the session still
+            %% holds the username.
+            ok = gen_tcp:send(Sock, [base64:encode(?PASSWORD), "\r\n"]),
+            ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 2000)),
+            Logs = logs(),
+            ?assertNotEqual(nomatch, binary:match(Logs, <<"bad_password">>)),
+            refute_secret(Logs, [User, base64:encode(User), ?PASSWORD])
         end}
     ].
 -else.

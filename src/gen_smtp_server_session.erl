@@ -427,17 +427,25 @@ terminate(Reason, #state{
 
 %% @hidden
 %% A crash report prints the last message the session received and its
-%% state. A line that carries credentials is left out of the message, and
-%% the client bytes not yet handled (pipelined, which can be SASL responses)
-%% are left out of the state.
+%% state.
+%%
+%% Left out of the message: a line that carries credentials, and the lines
+%% pipelined behind a message, which the reader hands over with it and which
+%% can be an AUTH command or SASL responses.
+%%
+%% Left out of the state: the client bytes not yet handled (the same
+%% pipelined lines), and what a SASL exchange keeps between its steps, which
+%% is the username during AUTH LOGIN.
 format_status(#{state := #state{socket = Socket, partial = Partial} = State} = Status) ->
-    Reported = Status#{state := State#state{pending = <<>>, partial = <<>>}},
+    Reported = Status#{state := State#state{pending = <<>>, partial = <<>>, authdata = undefined}},
     case Status of
         #{message := {SocketType, Socket, Packet}} when SocketType =:= tcp; SocketType =:= ssl ->
             case carries_credentials(<<Partial/binary, Packet/binary>>, State) of
                 true -> Reported#{message := {SocketType, Socket, redacted}};
                 false -> Reported
             end;
+        #{message := {receive_data, Result, Rest}} when is_binary(Rest), Rest =/= <<>> ->
+            Reported#{message := {receive_data, Result, redacted}};
         _ ->
             Reported
     end;
@@ -1612,10 +1620,13 @@ loggable_verb(Verb) ->
         false -> <<"non-SMTP">>
     end.
 
-%% AUTH parameters are logged without the initial response.
+%% AUTH parameters are logged without the initial response. The parameters
+%% of a line that is not an SMTP command are not logged, like its first word
+%% (see loggable_verb/1).
 loggable_parameters(Verb, Parameters) ->
-    case binstr:to_upper(Verb) of
-        <<"AUTH">> -> hd(binary:split(Parameters, <<" ">>));
+    case {loggable_verb(Verb), binstr:to_upper(Verb)} of
+        {<<"non-SMTP">>, _} -> <<"(not logged)">>;
+        {_, <<"AUTH">>} -> hd(binary:split(Parameters, <<" ">>));
         _ -> Parameters
     end.
 

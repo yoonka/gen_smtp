@@ -79,6 +79,36 @@ bare_newline_test_() ->
                     ?assertEqual(<<"250 Ok\r\n">>, reply(Sock)),
                     ?assertEqual(<<"Subject: x\r\n\r\nbody">>, data())
                 end}
+            end,
+            fun(Sock) ->
+                {"false: a bare CR that is the last byte of a read is found", fun() ->
+                    start_data(Sock),
+                    %% <CR>.<CR>, each CR at the end of a read of its own.
+                    ok = inet:setopts(Sock, [{nodelay, true}]),
+                    ok = gen_tcp:send(Sock, "Subject: x\r\n\r\nbody\r"),
+                    timer:sleep(100),
+                    ok = gen_tcp:send(Sock, ".\r"),
+                    timer:sleep(100),
+                    ?assertEqual(<<"451 Bare newline detected\r\n">>, cmd(Sock, [?SMUGGLED, "."])),
+                    ?assertEqual(<<"250 Ok\r\n">>, cmd(Sock, "NOOP")),
+                    ?assertEqual(
+                        none,
+                        receive
+                            {data, _} -> more
+                        after 0 -> none
+                        end
+                    )
+                end}
+            end,
+            fun(Sock) ->
+                {"false: a CRLF split across two reads is not a bare newline", fun() ->
+                    start_data(Sock),
+                    ok = inet:setopts(Sock, [{nodelay, true}]),
+                    ok = gen_tcp:send(Sock, "Subject: x\r"),
+                    timer:sleep(100),
+                    ?assertMatch(<<"250 ", _/binary>>, cmd(Sock, "\n\r\nbody\r\n.")),
+                    ?assertEqual(<<"Subject: x\r\n\r\nbody">>, data())
+                end}
             end
         ]},
         {foreach, local, fun() -> setup(strip) end, fun cleanup/1, [

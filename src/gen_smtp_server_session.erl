@@ -52,6 +52,9 @@
 %% rejected (see discard_data/6), or after what looks like an end-of-data line
 %% with bare newlines (see quiet/7).
 -define(DATA_STALL_TIMEOUT, 5000).
+%% How long the reader of a message waits for data before it looks at why the
+%% client is quiet (see quiet/7).
+-define(DATA_QUIET, 1000).
 
 %% External API
 -export([start_link/3, start_link/4]).
@@ -295,6 +298,12 @@ handle_info({receive_data, {error, Reason}, Rest}, #state{readmessage = true} = 
         _ ->
             end_data(Rest, State1)
     end;
+%% The client sent nothing for ?TIMEOUT while its message was read. The reader
+%% watches for that (see quiet/7): this process gets no message while a
+%% message is read, however much of it arrives, so its own timeout would
+%% measure how long the message takes, not how long the client is silent.
+handle_info({receive_data, {error, timeout}}, #state{readmessage = true} = State) ->
+    timed_out(State);
 handle_info({receive_data, {error, Other}}, #state{readmessage = true} = State) ->
     State1 = handle_error(data_receive_error, Other, State),
     {stop, {error_receiving_data, Other}, State1};
@@ -350,11 +359,12 @@ handle_info({Kind, _Socket, Reason}, State) when
 ->
     State1 = handle_error(Kind, Reason, State),
     {stop, normal, State1};
-handle_info(timeout, #state{socket = Socket, transport = Transport} = State) ->
-    send(State, "421 Error: timeout exceeded\r\n"),
-    Transport:close(Socket),
-    State1 = handle_error(timeout, [], State),
-    {stop, normal, State1};
+%% While a message is read, the reader watches for a silent client (see
+%% above). A timeout here only says that this process got no message.
+handle_info(timeout, #state{readmessage = true} = State) ->
+    {noreply, State};
+handle_info(timeout, State) ->
+    timed_out(State);
 handle_info(Info, #state{module = Module, callbackstate = OldCallbackState} = State) ->
     case erlang:function_exported(Module, handle_info, 2) of
         true ->
@@ -394,7 +404,8 @@ handle_packet(
                 end,
                 [link, {fullsweep_after, 0}]
             ),
-            {noreply, NewState#state{pending = <<>>}, ?TIMEOUT};
+            %% No timeout: the reader watches for a silent client.
+            {noreply, NewState#state{pending = <<>>}};
         {ok, NewState} ->
             {noreply, next_command(NewState), ?TIMEOUT};
         {stop, Reason, NewState} ->
@@ -427,17 +438,25 @@ terminate(Reason, #state{
 
 %% @hidden
 %% A crash report prints the last message the session received and its
-%% state. A line that carries credentials is left out of the message, and
-%% the client bytes not yet handled (pipelined, which can be SASL responses)
-%% are left out of the state.
+%% state.
+%%
+%% Left out of the message: a line that carries credentials, and the lines
+%% pipelined behind a message, which the reader hands over with it and which
+%% can be an AUTH command or SASL responses.
+%%
+%% Left out of the state: the client bytes not yet handled (the same
+%% pipelined lines), and what a SASL exchange keeps between its steps, which
+%% is the username during AUTH LOGIN.
 format_status(#{state := #state{socket = Socket, partial = Partial} = State} = Status) ->
-    Reported = Status#{state := State#state{pending = <<>>, partial = <<>>}},
+    Reported = Status#{state := State#state{pending = <<>>, partial = <<>>, authdata = undefined}},
     case Status of
         #{message := {SocketType, Socket, Packet}} when SocketType =:= tcp; SocketType =:= ssl ->
             case carries_credentials(<<Partial/binary, Packet/binary>>, State) of
                 true -> Reported#{message := {SocketType, Socket, redacted}};
                 false -> Reported
             end;
+        #{message := {receive_data, Result, Rest}} when is_binary(Rest), Rest =/= <<>> ->
+            Reported#{message := {receive_data, Result, redacted}};
         _ ->
             Reported
     end;
@@ -1054,6 +1073,13 @@ reject_sasl(Reply, State) ->
     send(State, [Reply, "\r\n"]),
     {ok, State#state{waitingauth = false, authdata = undefined}}.
 
+%% The client has sent nothing for ?TIMEOUT.
+timed_out(#state{socket = Socket, transport = Transport} = State) ->
+    send(State, "421 Error: timeout exceeded\r\n"),
+    Transport:close(Socket),
+    State1 = handle_error(timeout, [], State),
+    {stop, normal, State1}.
+
 %% Replies to a message rejected while it was received, and reports it to the
 %% callback module.
 reject_data(size_exceeded, State) ->
@@ -1240,34 +1266,19 @@ receive_data_start(<<>>, Transport, Socket, Size, MaxSize, Session, Options) ->
 receive_data_start(Pending, Transport, Socket, Size, MaxSize, Session, Options) ->
     got_data(Pending, [], Transport, Socket, 0, Size, MaxSize, Session, Options).
 
+%% Size counts every byte read, and the last of them can be the start of an
+%% end-of-data line (as far as <CRLF>.<CR>) rather than message. So the reader
+%% rejects a message for its size only beyond those bytes. A message that
+%% ends within them has its size checked by the session.
 receive_data(Acc, Transport, Socket, _, Size, MaxSize, Session, _Options) when
-    MaxSize =/= 'infinity', Size > MaxSize
+    MaxSize =/= 'infinity', Size > MaxSize + byte_size(?DATA_END) - 1
 ->
     ?LOG_INFO("SMTP message body size ~B exceeded maximum allowed ~B", [Size, MaxSize], ?LOGGER_META),
     discard_data(data_tail(Acc), <<>>, Transport, Socket, Session, size_exceeded);
 receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) ->
-    case Transport:recv(Socket, RecvSize, 1000) of
+    case Transport:recv(Socket, RecvSize, ?DATA_QUIET) of
         {ok, Packet} ->
             got_data(Packet, Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options);
-        {error, timeout} when RecvSize =:= 0, length(Acc) > 1 ->
-            % check that we didn't accidentally receive a \r\n.\r\n split across 2 receives
-            [A, B | Acc2] = Acc,
-            Packet = list_to_binary([B, A]),
-            case binstr:strpos(Packet, ?DATA_END) of
-                0 ->
-                    % uh-oh
-                    ?LOG_DEBUG(
-                        "no data on socket, and no DATA terminator, retrying ~p",
-                        [
-                            Session
-                        ],
-                        ?LOGGER_META
-                    ),
-                    % eventually we'll either get data or a different error, just keep retrying
-                    quiet(Acc, Transport, Socket, Size, MaxSize, Session, Options);
-                Index ->
-                    end_of_data(Packet, Index, Acc2, Session, Options)
-            end;
         {error, timeout} ->
             quiet(Acc, Transport, Socket, Size, MaxSize, Session, Options);
         {error, Reason} ->
@@ -1276,26 +1287,32 @@ receive_data(Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) 
     end.
 
 %% The client has sent nothing for a second, and its message has not ended.
+%%
 %% If the data so far ends with a line holding only a dot, with bare newlines
 %% around it (<LF>.<LF>), the client may take that for the end of its message
 %% and wait for the reply: only <CRLF>.<CRLF> ends a message. If it stays
 %% quiet, the message is rejected for its bare newlines, and the session
 %% closes the connection. The message is never taken to end there: a client
 %% that pauses after <LF>.<LF> and goes on could then smuggle commands.
+%%
+%% Otherwise the reader waits for the rest of the session's inactivity
+%% timeout, and reports a client that stays silent that long. The session
+%% cannot see this itself: see handle_info/2 for {receive_data, {error,
+%% timeout}}.
 quiet(Acc, Transport, Socket, Size, MaxSize, Session, Options) ->
-    case bare_end_of_data(tail_bytes(Acc, byte_size(?DATA_END))) of
-        false ->
-            receive_data(Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
-        true ->
-            case Transport:recv(Socket, 0, ?DATA_STALL_TIMEOUT) of
-                {ok, Packet} ->
-                    got_data(Packet, Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
-                {error, timeout} ->
-                    Session ! {receive_data, {error, bare_newline}, stalled};
-                {error, Reason} ->
-                    ?LOG_WARNING("SMTP receive error: ~p", [Reason], ?LOGGER_META),
-                    Session ! {receive_data, {error, Reason}}
-            end
+    {Timeout, Report} =
+        case bare_end_of_data(tail_bytes(Acc, byte_size(?DATA_END))) of
+            true -> {?DATA_STALL_TIMEOUT, {receive_data, {error, bare_newline}, stalled}};
+            false -> {?TIMEOUT - ?DATA_QUIET, {receive_data, {error, timeout}}}
+        end,
+    case Transport:recv(Socket, 0, Timeout) of
+        {ok, Packet} ->
+            got_data(Packet, Acc, Transport, Socket, 0, Size, MaxSize, Session, Options);
+        {error, timeout} ->
+            Session ! Report;
+        {error, Reason} ->
+            ?LOG_WARNING("SMTP receive error: ~p", [Reason], ?LOGGER_META),
+            Session ! {receive_data, {error, Reason}}
     end.
 
 %% Whether Tail, the end of a message's data, is a line holding only a dot
@@ -1309,23 +1326,28 @@ bare_end_of_data(Tail) ->
         nomatch -> false
     end.
 
-%% The last N bytes of the data in Acc (latest packet first), or all of it.
+%% The last N bytes of what the client has sent since the DATA command: the
+%% CRLF that ended that command, then the data in Acc (latest packet first).
+%% That CRLF starts the first line of the data, so ".<CRLF>" right after the
+%% 354 is an end-of-data line: a message with no data (RFC 5321 section
+%% 4.1.1.4).
 tail_bytes(Acc, N) ->
     tail_bytes(Acc, N, <<>>).
 
-tail_bytes([], _N, Tail) ->
-    Tail;
+tail_bytes([], N, Tail) ->
+    last_bytes(<<"\r\n", Tail/binary>>, N);
 tail_bytes([Packet | Acc], N, Tail) ->
-    Bin = <<Packet/binary, Tail/binary>>,
-    case byte_size(Bin) >= N of
-        true -> binary:part(Bin, byte_size(Bin) - N, N);
-        false -> tail_bytes(Acc, N, Bin)
+    Missing = N - byte_size(Tail),
+    case byte_size(Packet) >= Missing of
+        true -> <<(last_bytes(Packet, Missing))/binary, Tail/binary>>;
+        false -> tail_bytes(Acc, N, <<Packet/binary, Tail/binary>>)
     end.
 
 %% After a rejection (bare newline, size), reads and discards the rest of the
 %% message up to the end-of-data line, then reports the rejection with the
-%% bytes that followed that line. Prev is the end of the data before Packet,
-%% so that an end-of-data line split across two reads is found. A client that
+%% bytes that followed that line. Prev is the end of the data before Packet
+%% (see data_tail/1), so that an end-of-data line split across reads is
+%% found. A client that
 %% goes quiet before that line, such as one that ends it with bare LFs
 %% (<LF>.<LF>), is reported as stalled.
 discard_data(Prev, Packet, Transport, Socket, Session, Reason) ->
@@ -1346,14 +1368,21 @@ discard_data(Prev, Packet, Transport, Socket, Session, Reason) ->
             end
     end.
 
-data_tail([]) -> <<>>;
-data_tail([Last | _]) -> last_bytes(Last).
+%% The end of the data in Acc that can hold the start of an end-of-data
+%% line, whatever the size of the reads it came in.
+data_tail(Acc) ->
+    tail_bytes(Acc, byte_size(?DATA_END) - 1).
 
 %% The end of Bin that can hold the start of an end-of-data line split
 %% across two reads.
 last_bytes(Bin) ->
-    Keep = min(byte_size(Bin), byte_size(?DATA_END) - 1),
+    last_bytes(Bin, byte_size(?DATA_END) - 1).
+
+%% The last N bytes of Bin, or all of it.
+last_bytes(Bin, N) ->
+    Keep = min(byte_size(Bin), N),
     binary:part(Bin, byte_size(Bin) - Keep, Keep).
+
 %% One received packet of the message, the first one included (no previous
 %% packet). Acc holds the packets received before it, as received, latest
 %% first.
@@ -1364,21 +1393,26 @@ last_bytes(Bin) ->
 %% first would let <LF>.<LF> (fix) or <CRLF><LF>.<CRLF> (strip) end the
 %% message, and the session would run what follows as commands: the
 %% receiving half of SMTP smuggling.
+%%
+%% That line is looked for in every packet together with the end of the data
+%% before it, so it is found however the client's bytes were split into
+%% packets, and as soon as its last byte has come.
 got_data(Packet, Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Options) ->
-    Index = binstr:strpos(Packet, ?DATA_END),
-    %% The message data in Packet, with the CRLF that ends its last line.
+    Tail = data_tail(Acc),
+    End = find_end_of_data(Tail, Packet),
+    %% What Packet holds of the message and of its end-of-data line.
     Data =
-        case Index of
-            0 -> Packet;
-            _ -> binstr:substr(Packet, 1, Index + 1)
+        case End of
+            nomatch -> Packet;
+            {_Start, After} -> binary:part(Packet, 0, After)
         end,
     Reject =
         proplists:get_value(allow_bare_newlines, Options, false) =:= false andalso
             has_bare_newline(Data, prev_packet(Acc)),
     case Reject of
         true ->
-            discard_data(data_tail(Acc), Packet, Transport, Socket, Session, bare_newline);
-        false when Index =:= 0 ->
+            discard_data(Tail, Packet, Transport, Socket, Session, bare_newline);
+        false when End =:= nomatch ->
             ?LOG_DEBUG(
                 "received ~B bytes; size is now ~p",
                 [
@@ -1398,17 +1432,35 @@ got_data(Packet, Acc, Transport, Socket, RecvSize, Size, MaxSize, Session, Optio
                 Options
             );
         false ->
-            end_of_data(Packet, Index, Acc, Session, Options)
+            end_of_data(End, Packet, Acc, Session, Options)
     end.
 
 prev_packet([]) -> <<>>;
 prev_packet([Last | _]) -> Last.
 
-%% The end-of-data line starts at Index in Packet; Acc holds the message data
-%% received before Packet, latest first.
-end_of_data(Packet, Index, Acc, Session, Options) ->
-    String = binstr:substr(Packet, 1, Index - 1),
-    Rest = binstr:substr(Packet, Index + byte_size(?DATA_END)),
+%% Where the end-of-data line is, if Packet holds one or completes one that
+%% started in Tail, the end of the data before Packet (see data_tail/1).
+%% Returns {Start, After}: the line starts at offset Start of Packet, which
+%% is negative when it started that many bytes before Packet, and the bytes
+%% from offset After on followed it.
+find_end_of_data(Tail, Packet) ->
+    %% A line that started before Packet ends within Packet's first bytes.
+    Head = binary:part(Packet, 0, min(byte_size(Packet), byte_size(?DATA_END) - 1)),
+    case binary:match(<<Tail/binary, Head/binary>>, ?DATA_END) of
+        {Pos, Len} ->
+            {Pos - byte_size(Tail), Pos + Len - byte_size(Tail)};
+        nomatch ->
+            case binary:match(Packet, ?DATA_END) of
+                {Pos, Len} -> {Pos, Pos + Len};
+                nomatch -> nomatch
+            end
+    end.
+
+%% The end-of-data line is at {Start, After} in Packet (see
+%% find_end_of_data/2); Acc holds the message data received before Packet,
+%% latest first.
+end_of_data({Start, After}, Packet, Acc, Session, Options) ->
+    Rest = binary:part(Packet, After, byte_size(Packet) - After),
     ?LOG_DEBUG(
         "memory usage before flattening: ~p",
         [
@@ -1416,10 +1468,18 @@ end_of_data(Packet, Index, Acc, Session, Options) ->
         ],
         ?LOGGER_META
     ),
-    Result = bare_newlines(
-        proplists:get_value(allow_bare_newlines, Options, false),
-        list_to_binary(lists:reverse([String | Acc]))
-    ),
+    Message =
+        case Start >= 0 of
+            true ->
+                list_to_binary(lists:reverse([binary:part(Packet, 0, Start) | Acc]));
+            false ->
+                %% The line started -Start bytes before Packet: those bytes
+                %% are not the message's. When it started with the CRLF of
+                %% the DATA command, there is no message.
+                Before = list_to_binary(lists:reverse(Acc)),
+                binary:part(Before, 0, max(0, byte_size(Before) + Start))
+        end,
+    Result = bare_newlines(proplists:get_value(allow_bare_newlines, Options, false), Message),
     ?LOG_DEBUG(
         "memory usage after flattening: ~p",
         [
@@ -1455,22 +1515,23 @@ strip_bare_crlf(Bin) ->
     Options = [{return, binary}, global],
     re:replace(re:replace(Bin, "(?<!\r)\n", "", Options), "\r(?!\n)", "", Options).
 
-%% Whether Data, received after Prev, holds a bare CR or LF. An LF at the
-%% start of Data ends a CRLF when Prev ends with a CR, and a CR at the end of
-%% Data is taken to start a CRLF whose LF comes in the next read.
+%% Whether Data, received after Prev, holds a bare CR or LF. A CR at the end
+%% of Data is taken to start a CRLF whose LF comes in the next read, so it is
+%% checked with that read: when Prev ends with a CR, Data must start with its
+%% LF. Otherwise that CR was bare, and <CR>.<CR> sent as "body<CR>", then
+%% ".<CR>", would pass.
 has_bare_newline(<<>>, _Prev) ->
     false;
 has_bare_newline(Data, Prev) ->
-    Offset =
-        case Data of
-            <<$\n, _/binary>> when byte_size(Prev) > 0 ->
-                case binary:last(Prev) of
-                    $\r -> 1;
-                    _ -> 0
-                end;
-            _ ->
-                0
-        end,
+    PrevEndsWithCR = byte_size(Prev) > 0 andalso binary:last(Prev) =:= $\r,
+    case {PrevEndsWithCR, Data} of
+        {true, <<$\n, _/binary>>} -> has_bare_newline_from(Data, 1);
+        {true, _} -> true;
+        {false, _} -> has_bare_newline_from(Data, 0)
+    end.
+
+%% The same for Data from Offset on, with nothing left to check before it.
+has_bare_newline_from(Data, Offset) ->
     Checked =
         case binary:last(Data) of
             $\r -> binary:part(Data, 0, byte_size(Data) - 1);
@@ -1589,10 +1650,13 @@ loggable_verb(Verb) ->
         false -> <<"non-SMTP">>
     end.
 
-%% AUTH parameters are logged without the initial response.
+%% AUTH parameters are logged without the initial response. The parameters
+%% of a line that is not an SMTP command are not logged, like its first word
+%% (see loggable_verb/1).
 loggable_parameters(Verb, Parameters) ->
-    case binstr:to_upper(Verb) of
-        <<"AUTH">> -> hd(binary:split(Parameters, <<" ">>));
+    case {loggable_verb(Verb), binstr:to_upper(Verb)} of
+        {<<"non-SMTP">>, _} -> <<"(not logged)">>;
+        {_, <<"AUTH">>} -> hd(binary:split(Parameters, <<" ">>));
         _ -> Parameters
     end.
 
@@ -3538,6 +3602,89 @@ verify_cert_hostname(BinCert, Host) ->
     DecCert = public_key:pkix_decode_cert(BinCert, otp),
     ?assert(public_key:pkix_verify_hostname(DecCert, [{dns_id, Host}])).
 
+%% Feeds Packets to the reader as got_data/9 does, without a socket. Returns
+%% the message and the bytes that followed its end-of-data line.
+read_packets(Packets) ->
+    read_packets(Packets, []).
+
+read_packets([Packet | More], Acc) ->
+    case find_end_of_data(data_tail(Acc), Packet) of
+        nomatch ->
+            read_packets(More, [Packet | Acc]);
+        End ->
+            end_of_data(End, Packet, Acc, self(), [{allow_bare_newlines, ignore}]),
+            receive
+                {receive_data, Message, Rest} -> {Message, list_to_binary([Rest | More])}
+            end
+    end.
+
+%% Every way to split Stream into one, two or three packets, and one byte a
+%% packet.
+splits(Stream) ->
+    Size = byte_size(Stream),
+    Cuts = lists:seq(1, Size - 1),
+    [[Stream], [<<Byte>> || <<Byte>> <= Stream]] ++
+        [[binary:part(Stream, 0, I), binary:part(Stream, I, Size - I)] || I <- Cuts] ++
+        [
+            [binary:part(Stream, 0, I), binary:part(Stream, I, J - I), binary:part(Stream, J, Size - J)]
+         || I <- Cuts, J <- Cuts, I < J
+        ].
+
+message_reader_test_() ->
+    [
+        {"The end-of-data line is found in a packet, or across it and the data before", fun() ->
+            ?assertEqual({4, 9}, find_end_of_data(<<"\r\n">>, <<"body\r\n.\r\nNOOP\r\n">>)),
+            ?assertEqual({-2, 3}, find_end_of_data(<<"dy\r\n">>, <<".\r\nNOOP\r\n">>)),
+            ?assertEqual({-4, 1}, find_end_of_data(<<"\r\n.\r">>, <<"\n">>)),
+            %% Right after the DATA command: a message with no data.
+            ?assertEqual({-2, 3}, find_end_of_data(<<"\r\n">>, <<".\r\n">>)),
+            %% The first of two.
+            ?assertEqual({-3, 2}, find_end_of_data(<<"y\r\n.">>, <<"\r\nfoo\r\n.\r\n">>)),
+            ?assertEqual(nomatch, find_end_of_data(<<"dy\r\n">>, <<"..\r\n">>)),
+            ?assertEqual(nomatch, find_end_of_data(<<"ody\n">>, <<".\r\n">>)),
+            ?assertEqual(nomatch, find_end_of_data(<<"\r\n">>, <<"body\r\n">>))
+        end},
+        {"A message ends at its end-of-data line however its bytes are split into packets", fun() ->
+            Streams = [
+                {<<"Subject: x\r\n\r\nbody\r\n.\r\nNOOP\r\n">>, <<"Subject: x\r\n\r\nbody">>, <<"NOOP\r\n">>},
+                %% No data, and a single empty line.
+                {<<".\r\nNOOP\r\n">>, <<>>, <<"NOOP\r\n">>},
+                {<<"\r\n.\r\n">>, <<>>, <<>>},
+                %% A dot-stuffed line, a lone-dot line with bare newlines, and
+                %% a second end-of-data line.
+                {<<"a\r\n..\r\nb\n.\nc\r\n.\r\nd\r\n.\r\n">>, <<"a\r\n..\r\nb\n.\nc">>, <<"d\r\n.\r\n">>}
+            ],
+            [
+                ?assertEqual({Packets, Message, Rest}, erlang:insert_element(1, read_packets(Packets), Packets))
+             || {Stream, Message, Rest} <- Streams, Packets <- splits(Stream)
+            ]
+        end},
+        {"A quiet reader waits for the rest of the inactivity timeout, then reports the client", fun() ->
+            %% The socket of smtp_silent_transport is a process, which is
+            %% told each recv timeout; recv then times out at once.
+            Timeout = fun() ->
+                receive
+                    {recv, T} -> T
+                after 0 -> none
+                end
+            end,
+            Report = fun() ->
+                receive
+                    M when element(1, M) =:= receive_data -> M
+                after 0 -> none
+                end
+            end,
+            quiet([<<"body\r\n">>], smtp_silent_transport, self(), 6, infinity, self(), []),
+            ?assertEqual(?TIMEOUT - ?DATA_QUIET, Timeout()),
+            ?assertEqual({receive_data, {error, timeout}}, Report()),
+            %% After what a client may take for the end of its message, it
+            %% waits only until the client can be told.
+            quiet([<<"body\n.\n">>], smtp_silent_transport, self(), 8, infinity, self(), []),
+            ?assertEqual(?DATA_STALL_TIMEOUT, Timeout()),
+            ?assertEqual({receive_data, {error, bare_newline}, stalled}, Report())
+        end}
+    ].
+
 stray_newline_test_() ->
     [
         {"Bare newlines are found", fun() ->
@@ -3552,6 +3699,12 @@ stray_newline_test_() ->
         {"A CR at the end can start a CRLF split across two reads", fun() ->
             ?assertNot(has_bare_newline(<<"foo\r">>, <<>>)),
             ?assertNot(has_bare_newline(<<"\r">>, <<>>))
+        end},
+        {"A CR at the end of a read is bare unless the next read starts with its LF", fun() ->
+            ?assert(has_bare_newline(<<"foo\r\n">>, <<"bar\r">>)),
+            ?assert(has_bare_newline(<<".\r">>, <<"bar\r">>)),
+            ?assert(has_bare_newline(<<"\r\n">>, <<"bar\r">>)),
+            ?assertNot(has_bare_newline(<<"\nfoo\r">>, <<"bar\r">>))
         end},
         {"Leading bare LFs should check the previous packet", fun() ->
             ?assertNot(has_bare_newline(<<"\nfoo\r\n">>, <<"bar\r">>)),
@@ -3586,9 +3739,17 @@ stray_newline_test_() ->
             ?assertNot(bare_end_of_data(<<>>))
         end},
         {"The end of the data is taken across packets", fun() ->
+            ?assertEqual(<<"\r\n.\r">>, data_tail([<<"\r">>, <<".">>, <<"body\r\n">>])),
+            ?assertEqual(<<"dy\r\n">>, data_tail([<<"body\r\n">>])),
             ?assertEqual(<<"oo\n.\n">>, tail_bytes([<<"\n">>, <<".">>, <<"foo\n">>], 5)),
-            ?assertEqual(<<"ab">>, tail_bytes([<<"b">>, <<"a">>], 5)),
-            ?assertEqual(<<>>, tail_bytes([], 5))
+            ?assertEqual(<<".\n">>, tail_bytes([<<"long line\r\n.\n">>], 2))
+        end},
+        {"The data starts after the CRLF of the DATA command", fun() ->
+            ?assertEqual(<<"\r\n">>, data_tail([])),
+            ?assertEqual(<<"\r\n.">>, data_tail([<<".">>])),
+            ?assertEqual(<<"\r\nab">>, tail_bytes([<<"b">>, <<"a">>], 5)),
+            ?assertEqual(<<"\nab">>, tail_bytes([<<"b">>, <<"a">>], 3)),
+            ?assert(bare_end_of_data(tail_bytes([<<".\n">>], 5)))
         end},
         {"Ignoring them should work", fun() ->
             ?assertEqual(<<"foo">>, bare_newlines(ignore, <<"foo">>)),
